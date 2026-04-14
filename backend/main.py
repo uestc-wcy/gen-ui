@@ -47,25 +47,20 @@ deepseek = AsyncOpenAI(
 #  SSE 工具
 # ═══════════════════════════════════════════════
 
-def sse(event: str, data: dict | None = None) -> str:
-    """将一个事件打包为 SSE 格式字符串"""
+def sse(event: str, data: dict = None) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 # ═══════════════════════════════════════════════
-#  DeepSeek 流式调用封装
+#  DeepSeek 流式调用
 # ═══════════════════════════════════════════════
 
 async def stream_llm(
-    system: str,
-    user: str,
+    system: str, user: str,
     model: str = "deepseek-chat",
     temperature: float = 0.7,
 ) -> AsyncGenerator[str, None]:
-    """
-    调用 DeepSeek API，逐 token yield 纯文本内容。
-    对调用方来说，这就是一个「异步文本流」。
-    """
+    """调用 DeepSeek API，逐 token yield 纯文本"""
     try:
         response = await deepseek.chat.completions.create(
             model=model,
@@ -82,211 +77,256 @@ async def stream_llm(
     except RateLimitError:
         yield "\n⚠️ 请求过于频繁，请稍后再试"
     except (APIConnectionError, APIError) as e:
-        yield f"\n⚠️ DeepSeek API 调用失败: {e}"
+        yield f"\n⚠️ API 调用失败: {e}"
 
 
 # ═══════════════════════════════════════════════
-#  工作流定义
-#  每个工作流是一个 async generator，yield SSE 事件
+#  ★ 流式卡片工具函数（新增）
 # ═══════════════════════════════════════════════
 
-async def workflow_general(user_msg: str):
+def card_start(header: dict) -> str:
+    """发送卡片开始事件：包含 Header，前端立刻渲染卡片框架 + 骨架屏"""
+    return sse("card_start", {"header": header})
+
+
+def card_element(element: dict) -> str:
     """
-    通用对话工作流 —— 纯 DeepSeek 流式输出，无卡片
+    发送一个完整的卡片元素（非流式）
+    适用于：divider, button, 或已知完整内容的 text
+    前端收到后：带动画追加到卡片 body
     """
-    yield sse("node_start", {"id": "llm", "name": "DeepSeek 对话", "icon": "🤖"})
+    return sse("card_element", {"element": element})
 
-    async for token in stream_llm(
-        system=(
-            "你是 Coze 工作流 Demo 的 AI 助手。"
-            "请用简洁、专业、友好的方式回答用户。"
-            "支持中文和英文。"
-        ),
-        user=user_msg,
-    ):
-        yield sse("text", {"chunk": token})
 
-    yield sse("node_end", {"id": "llm"})
-    yield sse("done", {})
+def card_text_start() -> str:
+    """
+    开始一个新的流式文本元素
+    前端：创建一个空的 text 元素 + 显示闪烁光标
+    """
+    return sse("card_text_start", {})
 
+
+def card_text_chunk(chunk: str) -> str:
+    """
+    向当前流式文本元素追加一个文字片段
+    前端：追加到最后一个流式文本元素中
+    """
+    return sse("card_text_chunk", {"chunk": chunk})
+
+
+def card_text_end() -> str:
+    """结束当前流式文本元素，前端移除光标"""
+    return sse("card_text_end", {})
+
+
+def card_end() -> str:
+    """卡片完成，前端移除骨架屏"""
+    return sse("card_end", {})
+
+
+async def stream_llm_into_card(system: str, user: str) -> AsyncGenerator[str, None]:
+    """
+    ★ 核心封装：将 DeepSeek 流式输出直接灌入卡片文本元素
+    相当于 stream_llm() 的卡片版本，自动处理 card_text_start/end
+    """
+    yield card_text_start()
+    async for token in stream_llm(system, user):
+        yield card_text_chunk(token)
+    yield card_text_end()
+
+
+# ═══════════════════════════════════════════════
+#  ★ 工作流定义（全部改用流式卡片）
+# ═══════════════════════════════════════════════
 
 async def workflow_weather(user_msg: str):
     """
-    天气查询工作流
-    ━━━━━━━━━━━━━━━━━━━━
-    节点1 🧠 DeepSeek 分析意图（流式）
-    节点2 📊 天气数据卡片（一次性）
-    节点3 📝 DeepSeek 总结分析（流式）
-    节点4 📋 生活建议卡片（一次性）
+    天气查询工作流（全流式卡片版）
+    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    节点1 🧠 LLM 意图确认（流式文本）
+    节点2 🌤️ 天气数据卡片（流式卡片 — 元素逐个出现 + LLM 文字灌入卡片）
+    节点3 📝 LLM 深度分析（流式文本）
+    节点4 💡 生活建议卡片（流式卡片）
     """
-    # ── 节点 1: LLM 意图确认 ──
-    yield sse("node_start", {"id": "analyze", "name": "意图分析", "icon": "🧠"})
 
+    # ── 节点 1: LLM 意图确认 ──
+    yield sse("node_start", {"id": "intent", "name": "意图分析", "icon": "🧠"})
     async for token in stream_llm(
-        system="你是一个简短的确认助手。用一句话友好地确认用户想查询什么天气，不超过 25 个字。",
+        system="用一句话确认用户想查询什么天气，不超过20字。",
         user=user_msg,
     ):
         yield sse("text", {"chunk": token})
-
     yield sse("text", {"chunk": "\n\n"})
-    yield sse("node_end", {"id": "analyze"})
+    yield sse("node_end", {"id": "intent"})
 
-    # ── 节点 2: 天气数据卡片 ──
-    yield sse("node_start", {"id": "data", "name": "获取天气数据", "icon": "📊"})
-    await asyncio.sleep(0.3)  # 模拟数据获取延迟
+    # ── 节点 2: 天气数据卡片（★ 流式卡片） ──
+    yield sse("node_start", {"id": "weather_data", "name": "获取天气数据", "icon": "🌤️"})
 
-    yield sse("card", {"card": {
-        "header": {"title": "🌤️ 实时天气数据", "template": "blue"},
-        "elements": [
-            {"type": "text", "content": "📍 北京市 · 2025年1月15日 14:00"},
-            {"type": "divider"},
-            {"type": "text", "content": "🌡️ 当前气温：-3°C（体感 -8°C）"},
-            {"type": "text", "content": "💨 风力风向：北风 3-4 级"},
-            {"type": "text", "content": "💧 相对湿度：32%"},
-            {"type": "text", "content": "🌫️ 空气质量：AQI 156（中度污染）"},
-            {"type": "text", "content": "📊 今日温度范围：-8°C ~ 2°C"},
-        ]
-    }})
+    # 步骤 A: 卡片框架先出来
+    yield card_start({"title": "🌤️ 实时天气数据", "template": "blue"})
 
-    yield sse("node_end", {"id": "data"})
+    # 步骤 B: 元素逐个加入（每个都有入场动画）
+    await asyncio.sleep(0.15)
+    yield card_element({"type": "text", "content": "📍 北京市 · 2025年1月15日 14:00"})
+    await asyncio.sleep(0.15)
+    yield card_element({"type": "divider"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "text", "content": "🌡️ 当前气温：-3°C（体感 -8°C）"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "text", "content": "💨 风力：北风 3-4 级"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "text", "content": "💧 湿度：32% ｜ 🌫️ AQI 156（中度污染）"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "divider"})
 
-    # ── 节点 3: LLM 天气分析（流式） ──
-    yield sse("node_start", {"id": "summary", "name": "AI 天气分析", "icon": "📝"})
+    # ★ 步骤 C: 卡片内文本也用 DeepSeek 流式生成！
+    async for evt in stream_llm_into_card(
+        system="你是一个天气播报员。根据以下数据写一段 50 字以内的天气简报，"
+               "口语化、生动。数据：北京，-3°C，北风3-4级，湿度32%，AQI 156。",
+        user="",
+    ):
+        yield evt
 
+    yield card_end()
+    yield sse("node_end", {"id": "weather_data"})
+
+    # ── 节点 3: LLM 深度分析（流式文本） ──
+    yield sse("node_start", {"id": "analysis", "name": "AI 深度分析", "icon": "📝"})
+    yield sse("text", {"chunk": ""})
     async for token in stream_llm(
         system=(
-            "你是一个专业的天气分析师。根据以下数据给出详细分析：\n"
-            "城市：北京，日期：2025-01-15，气温：-3°C（体感-8°C），"
-            "北风3-4级，湿度32%，AQI 156（中度污染），温度范围-8°C到2°C。\n\n"
-            "请从以下 3 个角度分析，每段 2-3 句话：\n"
-            "1. 🌡️ 天气概况与体感\n"
-            "2. 🏃 出行建议\n"
-            "3. 😷 健康提醒"
+            "你是专业天气分析师。根据以下数据分析：\n"
+            "北京 2025-01-15，-3°C（体感-8°C），北风3-4级，"
+            "湿度32%，AQI 156。\n\n"
+            "从以下角度分析（每段2-3句）：\n"
+            "1. 🌡️ 天气概况\n2. 🏃 出行建议\n3. 😷 健康提醒"
         ),
         user=user_msg,
     ):
         yield sse("text", {"chunk": token})
+    yield sse("node_end", {"id": "analysis"})
 
+    # ── 节点 4: 生活建议卡片（★ 流式卡片 + LLM 流式文本灌入） ──
+    yield sse("node_start", {"id": "suggestion", "name": "生成建议卡片", "icon": "💡"})
+
+    yield card_start({"title": "💡 今日生活建议", "template": "green"})
+
+    await asyncio.sleep(0.12)
+    yield card_element({"type": "divider"})
+
+    # ★ 卡片内的建议文本由 DeepSeek 实时生成
+    async for evt in stream_llm_into_card(
+        system=(
+            "根据天气数据给出4条生活建议（每条一行，用 emoji 开头）：\n"
+            "北京，-3°C，北风3-4级，湿度32%，AQI 156 中度污染。\n"
+            "涵盖：穿戴、防护、补水、出行。每条15字以内。不要编号。"
+        ),
+        user="",
+    ):
+        yield evt
+
+    await asyncio.sleep(0.15)
+    yield card_element({"type": "divider"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "button", "text": "🌍 查看 7 天预报", "url": "https://weather.com"})
+    await asyncio.sleep(0.1)
+    yield card_element({"type": "button", "text": "📊 查看空气质量", "url": "https://aqicn.org/city/beijing/"})
+
+    yield card_end()
+    yield sse("node_end", {"id": "suggestion"})
+    yield sse("done", {})
+
+
+async def workflow_news(user_msg: str):
+    """新闻资讯工作流（流式卡片版）"""
+
+    yield sse("node_start", {"id": "search", "name": "热点搜索", "icon": "🔍"})
+
+    # ★ 流式卡片：新闻列表逐条出现
+    yield card_start({"title": "📰 今日热点", "template": "orange"})
+
+    news_items = [
+        ("🔥 AI 大模型技术突破：多模态能力再升级", "发布于 2 小时前 · 阅读 12.5 万"),
+        ("🚀 新能源汽车 5 月销量再创新高", "发布于 4 小时前 · 阅读 8.3 万"),
+        ("🌐 全球气候峰会达成新共识", "发布于 5 小时前 · 阅读 6.7 万"),
+        ("📱 苹果发布新一代 Vision Pro", "发布于 6 小时前 · 阅读 5.1 万"),
+    ]
+
+    for i, (title, meta) in enumerate(news_items):
+        await asyncio.sleep(0.25)          # 每条新闻间隔 250ms
+        yield card_element({"type": "text", "content": title})
+        await asyncio.sleep(0.08)
+        yield card_element({"type": "text", "content": f"   {meta}"})
+        if i < len(news_items) - 1:
+            yield card_element({"type": "divider"})
+
+    yield card_end()
+    yield sse("node_end", {"id": "search"})
+
+    # LLM 摘要
+    yield sse("node_start", {"id": "summary", "name": "AI 摘要", "icon": "📝"})
+    yield sse("text", {"chunk": ""})
+    async for token in stream_llm(
+        system="你是新闻摘要助手。对以下4条新闻各用一句话概括：\n"
+               "1. AI大模型多模态突破\n2. 新能源汽车销量新高\n"
+               "3. 全球气候峰会共识\n4. 苹果Vision Pro新品",
+        user=user_msg,
+    ):
+        yield sse("text", {"chunk": token})
     yield sse("node_end", {"id": "summary"})
-
-    # ── 节点 4: 生活建议卡片 ──
-    yield sse("node_start", {"id": "action", "name": "生成建议卡片", "icon": "📋"})
-    await asyncio.sleep(0.2)
-
-    yield sse("card", {"card": {
-        "header": {"title": "💡 今日生活建议", "template": "green"},
-        "elements": [
-            {"type": "text", "content": "🧥 穿戴：羽绒服 + 围巾 + 手套，注意防风"},
-            {"type": "text", "content": "😷 防护：AQI 偏高，外出佩戴 N95 口罩"},
-            {"type": "text", "content": "💧 补水：空气干燥，每日饮水 2000ml 以上"},
-            {"type": "text", "content": "🚗 出行：道路可能结冰，注意减速慢行"},
-            {"type": "divider"},
-            {"type": "button", "text": "🌍 查看 7 天预报", "url": "https://weather.com"} ,
-            {"type": "button", "text": "📊 查看空气质量", "url": "https://aqicn.org/city/beijing/"} ,
-        ]
-    }})
-
-    yield sse("node_end", {"id": "action"})
     yield sse("done", {})
 
 
 async def workflow_translate(user_msg: str):
-    """
-    翻译工作流
-    ━━━━━━━━━━━━
-    节点1 🔍 语言检测 + DeepSeek 流式翻译
-    节点2 📋 翻译结果卡片
-    """
-    # ── 节点 1: LLM 翻译（流式） ──
+    """翻译工作流（流式卡片）"""
+
+    # ★ 翻译结果直接灌入卡片
     yield sse("node_start", {"id": "translate", "name": "AI 翻译", "icon": "🌍"})
 
-    async for token in stream_llm(
+    yield card_start({"title": "🌍 翻译结果", "template": "blue"})
+    yield card_element({"type": "divider"})
+
+    # DeepSeek 翻译结果 → 直接流式写入卡片
+    async for evt in stream_llm_into_card(
         system=(
-            "你是一个专业翻译。请将用户输入的内容翻译成中文（如果原文是中文则翻译成英文）。"
-            "直接输出翻译结果，不要加任何解释。保持原文的格式和语气。"
+            "你是专业翻译。将用户输入翻译成中文（原文是中文则翻译成英文）。"
+            "直接输出翻译结果，不要解释。"
         ),
         user=user_msg,
     ):
-        yield sse("text", {"chunk": token})
+        yield evt
+
+    await asyncio.sleep(0.15)
+    yield card_element({"type": "divider"})
+    yield card_element({"type": "text", "content": "🤖 引擎：DeepSeek-V3 · 支持中英日韩法德等 50+ 语种"})
+    yield card_end()
 
     yield sse("node_end", {"id": "translate"})
-
-    # ── 节点 2: 翻译信息卡片 ──
-    yield sse("node_start", {"id": "info", "name": "翻译信息", "icon": "📋"})
-    await asyncio.sleep(0.2)
-
-    yield sse("card", {"card": {
-        "header": {"title": "📋 翻译详情", "template": "blue"},
-        "elements": [
-            {"type": "text", "content": "🤖 翻译引擎：DeepSeek-V3"},
-            {"type": "text", "content": "🌍 支持语种：中/英/日/韩/法/德 等 50+"},
-            {"type": "text", "content": "💡 提示：可以发送更长的文本进行翻译"},
-            {"type": "divider"},
-            {"type": "button", "text": "反馈翻译质量", "url": "#"},
-        ]
-    }})
-
-    yield sse("node_end", {"id": "info"})
     yield sse("done", {})
 
 
-async def workflow_code(user_msg: str):
-    """
-    代码分析工作流
-    ━━━━━━━━━━━━━━
-    节点1 📊 分析报告卡片
-    节点2 🤖 DeepSeek 流式分析
-    """
-    # ── 节点 1: 代码元信息卡片 ──
-    yield sse("node_start", {"id": "meta", "name": "代码元信息", "icon": "📊"})
-    await asyncio.sleep(0.2)
-
-    yield sse("card", {"card": {
-        "header": {"title": "💻 代码分析报告", "template": "blue"},
-        "elements": [
-            {"type": "text", "content": "📋 分析维度：质量 / 性能 / 安全 / 可读性"},
-            {"type": "text", "content": "🤖 分析引擎：DeepSeek-V3"},
-            {"type": "divider"},
-            {"type": "text", "content": "⏳ AI 正在深度分析中..."},
-        ]
-    }})
-
-    yield sse("node_end", {"id": "meta"})
-
-    # ── 节点 2: LLM 深度分析（流式） ──
-    yield sse("node_start", {"id": "analysis", "name": "AI 深度分析", "icon": "🤖"})
-
+async def workflow_general(user_msg: str):
+    """通用对话（纯文本流式）"""
+    yield sse("node_start", {"id": "llm", "name": "DeepSeek 对话", "icon": "🤖"})
+    yield sse("text", {"chunk": ""})
     async for token in stream_llm(
-        system=(
-            "你是一个高级代码审查专家。请从以下维度分析用户提供的代码：\n"
-            "1. ✅ 代码质量与可读性\n"
-            "2. ⚡ 潜在性能问题\n"
-            "3. 🔒 安全隐患\n"
-            "4. 🛠️ 改进建议\n\n"
-            "每个维度给出具体分析和代码示例（如适用）。"
-        ),
+        system="你是 Coze 工作流 Demo 的 AI 助手。简洁专业地回答。",
         user=user_msg,
     ):
         yield sse("text", {"chunk": token})
-
-    yield sse("node_end", {"id": "analysis"})
+    yield sse("node_end", {"id": "llm"})
     yield sse("done", {})
 
 
 # ═══════════════════════════════════════════════
-#  工作流路由（意图 → 工作流映射）
+#  路由
 # ═══════════════════════════════════════════════
 
-WORKFLOW_ROUTES = {
-    "weather":   {"keywords": ["天气", "气温", "下雨", "下雪", "温度", "气候", "天气怎么样"], "handler": workflow_weather},
-    "translate": {"keywords": ["翻译", "translate", "英文", "中文翻译", "日语", "韩语"], "handler": workflow_translate},
-    "code":      {"keywords": ["代码", "code", "函数", "bug", "编程", "程序", "报错", "python", "javascript", "java"], "handler": workflow_code},
+ROUTES = {
+    "weather":   ["天气", "气温", "下雨", "下雪", "温度", "气候"],
+    "news":      ["新闻", "资讯", "热点", "头条"],
+    "translate": ["翻译", "translate", "英文", "中文翻译"],
 }
-
-
-# ═══════════════════════════════════════════════
-#  HTTP 路由
-# ═══════════════════════════════════════════════
 
 class ChatRequest(BaseModel):
     message: str
@@ -294,18 +334,17 @@ class ChatRequest(BaseModel):
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
-    """
-    核心 SSE 端点
-    根据用户消息路由到不同工作流，将工作流事件流式返回给前端
-    """
     msg = req.message
     msg_lower = msg.lower()
 
-    # 路由：查找匹配的工作流
-    workflow = workflow_general(msg)  # 默认
-    for route in WORKFLOW_ROUTES.values():
-        if any(kw in msg_lower for kw in route["keywords"]):
-            workflow = route["handler"](msg)
+    workflow = workflow_general(msg)
+    for wf_key, keywords in ROUTES.items():
+        if any(kw in msg_lower for kw in keywords):
+            workflow = {
+                "weather":   workflow_weather,
+                "news":      workflow_news,
+                "translate": workflow_translate,
+            }[wf_key](msg)
             break
 
     return StreamingResponse(
@@ -314,15 +353,14 @@ async def chat(req: ChatRequest):
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # 防止 nginx 缓冲
+            "X-Accel-Buffering": "no",
         },
     )
 
 
 @app.get("/api/health")
 async def health():
-    """健康检查"""
-    return {"status": "ok", "deepseek_configured": bool(os.getenv("DEEPSEEK_API_KEY"))}
+    return {"status": "ok", "deepseek": bool(os.getenv("DEEPSEEK_API_KEY"))}
 
 
 if __name__ == "__main__":
